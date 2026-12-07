@@ -1,17 +1,20 @@
 /**
  * Auto-Scan Lembar Jawaban PG — Format Excel jwbnpg
- * 100% Client-Side | Gemini 2.5 Flash Multimodal Vision
+ * 100% Client-Side | DeepSeek Vision API (deepseek-flash)
  */
 
 const TOTAL_STUDENTS = 40;
 const MAX_QUESTIONS = 30;
 const STORAGE_KEY_STATE = 'smk_jwbnpg_state_v1';
-const STORAGE_KEY_API = 'smk_jwbnpg_gemini_api_key';
-const GEMINI_MODEL = 'gemini-2.5-flash';
+const STORAGE_KEY_API = 'smk_jwbnpg_deepseek_api_key';
+const STORAGE_KEY_ENDPOINT = 'smk_jwbnpg_deepseek_endpoint';
+
+const DEFAULT_DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/chat/completions';
+const DEEPSEEK_MODEL = 'deepseek-flash';
 const BATCH_DELAY_MS = 2200; // Jeda aman antar request API
 
 // =========================================================================
-// 1. INDEXEDDB STORAGE UNTUK FOTO (Agar localStorage tidak penuh 5MB)
+// 1. INDEXEDDB STORAGE UNTUK FOTO (Agar localStorage tidak penuh)
 // =========================================================================
 const ImageStore = (() => {
   const DB_NAME = 'smk_jwbnpg_images_db';
@@ -20,7 +23,7 @@ const ImageStore = (() => {
 
   function openDB() {
     if (dbPromise) return dbPromise;
-    dbPromise = new Promise((resolve, reject) => {
+    dbPromise = new Promise((resolve) => {
       if (!window.indexedDB) {
         resolve(null);
         return;
@@ -105,7 +108,7 @@ function createDefaultStudents() {
     hasImage: false,
     status: 'belum_upload', // belum_upload | siap | memproses | selesai | perlu_cek | error
     errorMsg: '',
-    answers: Array(MAX_QUESTIONS).fill(''), // Disimpan 30 slot agar ganti 20/25/30 tidak menghilangkan data
+    answers: Array(MAX_QUESTIONS).fill(''),
   }));
 }
 
@@ -124,7 +127,7 @@ function createDefaultState() {
 }
 
 let state = loadState();
-const imageCache = new Map(); // id (1..40) -> base64 JPEG dataURL
+const imageCache = new Map();
 let isBatchRunning = false;
 let stopBatchRequested = false;
 let isGridCollapsed = false;
@@ -176,7 +179,11 @@ function saveState() {
     localStorage.setItem(STORAGE_KEY_STATE, JSON.stringify(state));
     const el = document.getElementById('autosaveIndicator');
     if (el) {
-      const now = new Date().toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      const now = new Date().toLocaleTimeString('id-ID', {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
       el.textContent = `Tersimpan ${now}`;
     }
   } catch (err) {
@@ -190,6 +197,20 @@ function getApiKey() {
 
 function setApiKey(key) {
   localStorage.setItem(STORAGE_KEY_API, key.trim());
+}
+
+function getApiEndpoint() {
+  const saved = (localStorage.getItem(STORAGE_KEY_ENDPOINT) || '').trim();
+  return saved || DEFAULT_DEEPSEEK_ENDPOINT;
+}
+
+function setApiEndpoint(url) {
+  const cleaned = url.trim();
+  if (!cleaned) {
+    localStorage.removeItem(STORAGE_KEY_ENDPOINT);
+  } else {
+    localStorage.setItem(STORAGE_KEY_ENDPOINT, cleaned);
+  }
 }
 
 // =========================================================================
@@ -291,7 +312,7 @@ function sleep(ms) {
 }
 
 // =========================================================================
-// 5. INTEGRASI GEMINI API (VISION)
+// 5. INTEGRASI DEEPSEEK API (VISION)
 // =========================================================================
 function buildVisionPrompt(questionCount) {
   return `Kamu adalah asisten pemeriksa lembar jawaban Pilihan Ganda (PG) sekolah SMK yang sangat teliti.
@@ -302,88 +323,101 @@ ATURAN PEMBACAAN KETAT:
 2. Jika siswa mencoret/meralat satu jawaban lalu menulis atau menyilang jawaban pengganti di sebelahnya, ABAIKAN jawaban yang dicoret dan ambil hanya jawaban final yang dimaksud siswa.
 3. Jika sebuah nomor kosong / tidak dijawab sama sekali, isi dengan tanda "-".
 4. Jika sebuah nomor memiliki lebih dari satu jawaban aktif (ganda tanpa ralat jelas), tulisan tidak bisa dibedakan hurufnya, atau terlalu buram/ragu, isi dengan tanda "?".
-5. Kembalikan JSON valid berisi properti "answers" berupa array dengan TEPAT ${questionCount} elemen berurutan dari soal nomor 1 hingga nomor ${questionCount}.
-6. Setiap elemen array HANYA boleh berisi satu karakter uppercase: "A", "B", "C", "D", "E", "-", atau "?".`;
+5. Jawab HANYA dalam format JSON valid tanpa teks tambahan, dengan struktur:
+{"answers": ["A", "B", "C", ...]}
+6. Array "answers" harus berisi TEPAT ${questionCount} elemen berurutan dari nomor 1 hingga nomor ${questionCount}.
+7. Setiap elemen array HANYA boleh berisi satu karakter uppercase: "A", "B", "C", "D", "E", "-", atau "?".`;
 }
 
-async function callGeminiVision(dataUrl, questionCount, retryOn429 = true) {
-  const apiKey = getApiKey();
-  if (!apiKey) {
-    throw new Error('API Key Gemini belum diisi.');
+async function parseDeepSeekHttpError(response) {
+  let detail = `HTTP ${response.status}`;
+  try {
+    const errJson = await response.json();
+    if (errJson?.error?.message) detail = errJson.error.message;
+  } catch {
+    // abaikan jika respons bukan JSON
   }
 
-  const base64Data = dataUrl.split(',')[1];
-  if (!base64Data) {
+  if (response.status === 401) {
+    return `API Key tidak valid atau ditolak (401): ${detail}`;
+  }
+  if (response.status === 402) {
+    return `Saldo DeepSeek API tidak mencukupi (402). Silakan top-up di platform.deepseek.com.`;
+  }
+  if (response.status === 429) {
+    return `Batas permintaan API tercapai (429): ${detail}`;
+  }
+  return detail;
+}
+
+async function callDeepSeekVision(dataUrl, questionCount, retryOn429 = true) {
+  const apiKey = getApiKey();
+  if (!apiKey) {
+    throw new Error('API Key DeepSeek belum diisi.');
+  }
+
+  if (!dataUrl || !dataUrl.startsWith('data:image/')) {
     throw new Error('Data gambar tidak valid.');
   }
 
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
-
+  const endpoint = getApiEndpoint();
   const payload = {
-    contents: [
+    model: DEEPSEEK_MODEL,
+    temperature: 0.1,
+    response_format: { type: 'json_object' },
+    messages: [
       {
-        parts: [
-          { text: buildVisionPrompt(questionCount) },
+        role: 'user',
+        content: [
+          { type: 'text', text: buildVisionPrompt(questionCount) },
           {
-            inlineData: {
-              mimeType: 'image/jpeg',
-              data: base64Data,
-            },
+            type: 'image_url',
+            image_url: { url: dataUrl },
           },
         ],
       },
     ],
-    generationConfig: {
-      temperature: 0.1,
-      responseMimeType: 'application/json',
-      responseSchema: {
-        type: 'OBJECT',
-        properties: {
-          answers: {
-            type: 'ARRAY',
-            items: { type: 'STRING' },
-          },
-        },
-        required: ['answers'],
-      },
-    },
   };
 
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+  let response;
+  try {
+    response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    throw new Error(
+      'Gagal terhubung ke server API (kemungkinan terblokir CORS browser atau koneksi terputus). Jika terjadi di GitHub Pages, gunakan URL Proxy di kolom Endpoint.'
+    );
+  }
 
   // Tangani rate-limit (429) dengan 1x retry otomatis setelah 5 detik
   if (response.status === 429 && retryOn429) {
     showToast('Terkena batas permintaan API (429). Menunggu 5 detik lalu mencoba ulang...', 'warning');
     await sleep(5000);
-    return callGeminiVision(dataUrl, questionCount, false);
+    return callDeepSeekVision(dataUrl, questionCount, false);
   }
 
   if (!response.ok) {
-    let errText = `HTTP ${response.status}`;
-    try {
-      const errJson = await response.json();
-      if (errJson?.error?.message) errText = errJson.error.message;
-    } catch {
-      // abaikan
-    }
-    throw new Error(errText);
+    const errMsg = await parseDeepSeekHttpError(response);
+    throw new Error(errMsg);
   }
 
   const data = await response.json();
-  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+  const rawText = data?.choices?.[0]?.message?.content;
   if (!rawText) {
-    throw new Error('Respons AI kosong atau terblokir filter.');
+    throw new Error('Respons AI kosong.');
   }
 
   const cleanedText = rawText.replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
   const parsed = JSON.parse(cleanedText);
 
   if (!parsed || !Array.isArray(parsed.answers)) {
-    throw new Error('Format JSON dari AI tidak sesuai.');
+    throw new Error('Format JSON dari DeepSeek tidak sesuai (tidak ada array "answers").');
   }
 
   const normalized = [];
@@ -399,32 +433,44 @@ async function testApiConnection() {
   const apiKey = getApiKey();
   if (!apiKey) {
     updateApiStatusBadge('empty');
-    showToast('Masukkan API Key Gemini terlebih dahulu.', 'warning');
+    showToast('Masukkan DeepSeek API Key terlebih dahulu.', 'warning');
     return;
   }
 
   updateApiStatusBadge('testing');
   try {
-    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: 'Balas hanya dengan kata OK.' }] }],
-        generationConfig: { maxOutputTokens: 10 },
-      }),
-    });
+    const endpoint = getApiEndpoint();
+    let res;
+    try {
+      res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model: DEEPSEEK_MODEL,
+          max_tokens: 10,
+          messages: [{ role: 'user', content: 'Balas hanya dengan kata OK.' }],
+        }),
+      });
+    } catch {
+      throw new Error(
+        'Request diblokir browser (CORS) atau jaringan bermasalah. Gunakan Cloudflare Worker Proxy pada kolom Endpoint API.'
+      );
+    }
 
     if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err?.error?.message || `HTTP ${res.status}`);
+      const errMsg = await parseDeepSeekHttpError(res);
+      throw new Error(errMsg);
     }
 
     updateApiStatusBadge('connected');
-    showToast('Koneksi Gemini API (gemini-2.5-flash) berhasil!', 'success');
+    showToast(`Koneksi DeepSeek API (${DEEPSEEK_MODEL}) berhasil!`, 'success');
   } catch (err) {
     updateApiStatusBadge('error');
-    showToast(`Koneksi API gagal: ${err.message}`, 'error');
+    console.error('Detail Error DeepSeek API:', err);
+    showToast(`Koneksi API gagal: ${err.message}`, 'error', 7000);
   }
 }
 
@@ -451,7 +497,7 @@ function updateApiStatusBadge(mode) {
     connected: {
       cls: 'bg-emerald-100 text-emerald-800',
       dot: 'bg-emerald-500',
-      text: 'Terhubung (Gemini 2.5 Flash)',
+      text: `Terhubung (${DEEPSEEK_MODEL})`,
     },
     error: {
       cls: 'bg-rose-100 text-rose-800',
@@ -479,7 +525,7 @@ async function processSingleStudent(studentId) {
   }
 
   if (!getApiKey()) {
-    showToast('Isi Gemini API Key terlebih dahulu di panel atas.', 'warning');
+    showToast('Isi DeepSeek API Key terlebih dahulu di panel atas.', 'warning');
     document.getElementById('apiKeyInput')?.focus();
     return false;
   }
@@ -491,7 +537,7 @@ async function processSingleStudent(studentId) {
 
   try {
     const n = state.config.jumlahSoal;
-    const detected = await callGeminiVision(imgData, n);
+    const detected = await callDeepSeekVision(imgData, n);
 
     for (let i = 0; i < n; i++) {
       student.answers[i] = detected[i];
@@ -510,7 +556,7 @@ async function processSingleStudent(studentId) {
     saveState();
     renderStudentCard(student);
     updateStats();
-    showToast(`Siswa ${studentId} gagal diproses: ${err.message}`, 'error');
+    showToast(`Siswa ${studentId} gagal diproses: ${err.message}`, 'error', 6000);
     return false;
   }
 }
@@ -518,17 +564,15 @@ async function processSingleStudent(studentId) {
 async function processAllUploadedStudents() {
   if (isBatchRunning) return;
   if (!getApiKey()) {
-    showToast('Masukkan Gemini API Key terlebih dahulu.', 'warning');
+    showToast('Masukkan DeepSeek API Key terlebih dahulu.', 'warning');
     document.getElementById('apiKeyInput')?.focus();
     return;
   }
 
-  // Ambil semua siswa yang memiliki foto (prioritaskan yang belum selesai / siap / error)
   const candidates = state.students.filter(
     (s) => s.hasImage && imageCache.has(s.id) && (s.status === 'siap' || s.status === 'error')
   );
 
-  // Jika semua yang diupload sudah pernah diproses, tanyakan apakah ingin memproses ulang semua
   let queue = candidates;
   if (queue.length === 0) {
     const allWithImages = state.students.filter((s) => s.hasImage && imageCache.has(s.id));
@@ -574,7 +618,6 @@ async function processAllUploadedStudents() {
     const ok = await processSingleStudent(stu.id);
     if (ok) successCount++;
 
-    // Jeda aman rate-limit sebelum siswa berikutnya
     if (i < queue.length - 1 && !stopBatchRequested) {
       await sleep(BATCH_DELAY_MS);
     }
@@ -657,7 +700,6 @@ function buildStudentCardElement(stu) {
     </div>
 
     <div class="flex items-center gap-2.5">
-      <!-- Thumbnail Preview -->
       <div class="w-16 h-16 rounded-lg border border-slate-300 bg-white overflow-hidden shrink-0 flex items-center justify-center relative group">
         ${
           imgUrl
@@ -666,7 +708,6 @@ function buildStudentCardElement(stu) {
         }
       </div>
 
-      <!-- Tombol Aksi -->
       <div class="flex-1 flex flex-col gap-1.5 min-w-0">
         <label class="w-full cursor-pointer text-center px-2.5 py-1.5 rounded-lg bg-white hover:bg-indigo-50 border border-slate-300 hover:border-indigo-400 text-slate-700 text-[11px] font-semibold transition">
           ${imgUrl ? 'Ganti Foto' : 'Upload / Foto'}
@@ -721,7 +762,6 @@ function renderMatrixTable() {
 
   const n = state.config.jumlahSoal;
 
-  // Render Header
   let headerHtml = `
     <tr>
       <th class="sticky-col-no px-2 py-2.5 text-center font-bold text-slate-700 border-b border-r border-slate-200 w-[44px]">No</th>
@@ -734,7 +774,6 @@ function renderMatrixTable() {
   headerHtml += `</tr>`;
   thead.innerHTML = headerHtml;
 
-  // Render Rows
   const visibleStudents = reviewOnly
     ? state.students.filter((s) => s.status === 'perlu_cek')
     : state.students;
@@ -832,8 +871,6 @@ function buildTsvForExcel() {
     const active = stu.answers.slice(0, n);
     const hasAnyAnswer = active.some((v) => v !== '');
 
-    // Baris siswa yang belum diupload & belum diisi tetap mengirim N kolom kosong (\t)
-    // agar posisi Siswa 1 s.d. 40 sejajar sempurna saat di-paste di sel F13 Excel
     if (!stu.hasImage && !hasAnyAnswer) {
       return Array(n).fill('').join('\t');
     }
@@ -859,7 +896,7 @@ async function copyTsvToClipboard() {
       document.body.removeChild(ta);
     }
     showToast("Berhasil disalin! Buka Excel sheet 'jwbnpg', klik sel F13, lalu tekan Ctrl+V.", 'success', 6000);
-  } catch (err) {
+  } catch {
     showToast('Gagal menyalin otomatis ke clipboard. Pastikan izin clipboard aktif.', 'error');
   }
 }
@@ -1038,6 +1075,11 @@ function syncConfigInputsFromState() {
   document.getElementById('apiKeyInput').value = apiKey;
   updateApiStatusBadge(apiKey ? 'saved' : 'empty');
 
+  const endpointEl = document.getElementById('apiEndpointInput');
+  if (endpointEl) {
+    endpointEl.value = getApiEndpoint();
+  }
+
   document.getElementById('tingkatKelasSelect').value = state.config.tingkatKelas;
   document.getElementById('programKeahlianSelect').value = state.config.programKeahlian;
   document.getElementById('jenisAsesmenSelect').value = state.config.jenisAsesmen;
@@ -1049,12 +1091,18 @@ function syncConfigInputsFromState() {
 }
 
 function bindEvents() {
-  // API Key Controls
   const apiInput = document.getElementById('apiKeyInput');
   apiInput.addEventListener('input', (e) => {
     setApiKey(e.target.value);
     updateApiStatusBadge(e.target.value.trim() ? 'saved' : 'empty');
   });
+
+  const endpointInput = document.getElementById('apiEndpointInput');
+  if (endpointInput) {
+    endpointInput.addEventListener('input', (e) => {
+      setApiEndpoint(e.target.value);
+    });
+  }
 
   document.getElementById('toggleApiKeyBtn').addEventListener('click', (e) => {
     const isHidden = apiInput.type === 'password';
@@ -1064,7 +1112,6 @@ function bindEvents() {
 
   document.getElementById('testApiKeyBtn').addEventListener('click', testApiConnection);
 
-  // Config Fields
   const bindConfig = (id, key) => {
     document.getElementById(id).addEventListener('input', (e) => {
       state.config[key] = e.target.value;
@@ -1077,7 +1124,6 @@ function bindEvents() {
   bindConfig('mataPelajaranInput', 'mataPelajaran');
   bindConfig('kelasRombelInput', 'kelasRombel');
 
-  // Radio Jumlah Soal (20 / 25 / 30)
   document.querySelectorAll('input[name="jumlahSoal"]').forEach((radio) => {
     radio.addEventListener('change', (e) => {
       state.config.jumlahSoal = Number(e.target.value);
@@ -1089,7 +1135,6 @@ function bindEvents() {
     });
   });
 
-  // Grid Event Delegation (Upload, Process, Zoom, Remove)
   const grid = document.getElementById('studentGrid');
   grid.addEventListener('change', async (e) => {
     const target = e.target;
@@ -1148,7 +1193,6 @@ function bindEvents() {
     }
   });
 
-  // Filter & Collapse Grid
   document.getElementById('studentFilterSelect').addEventListener('change', renderStudentGrid);
   document.getElementById('toggleGridBtn').addEventListener('click', (e) => {
     isGridCollapsed = !isGridCollapsed;
@@ -1156,13 +1200,11 @@ function bindEvents() {
     e.target.textContent = isGridCollapsed ? 'Tampilkan Grid (40)' : 'Sembunyikan Grid';
   });
 
-  // Batch Controls
   document.getElementById('processAllBtn').addEventListener('click', processAllUploadedStudents);
   document.getElementById('stopQueueBtn').addEventListener('click', () => {
     stopBatchRequested = true;
   });
 
-  // Matrix Live Edit & Keyboard Navigation
   const tbody = document.getElementById('matrixTbody');
   tbody.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-action="zoom-from-table"]');
@@ -1193,7 +1235,6 @@ function bindEvents() {
     if (prevStatus !== stu.status) {
       renderStudentCard(stu);
       updateStats();
-      // Perbarui badge status di baris tabel tanpa merusak fokus input
       const row = input.closest('tr');
       const statusBadge = row?.querySelector('td:nth-child(3) span');
       if (statusBadge) {
@@ -1203,7 +1244,6 @@ function bindEvents() {
       }
     }
 
-    // Auto-pindah ke soal berikutnya setelah mengetik karakter valid
     if (cleaned) {
       const nextInput = tbody.querySelector(`input[data-student="${studentId}"][data-q="${qIdx + 1}"]`);
       if (nextInput) {
@@ -1246,14 +1286,13 @@ function bindEvents() {
 
   document.getElementById('tableFilterReviewOnly').addEventListener('change', renderMatrixTable);
 
-  // Export & Reset
   document.getElementById('copyTsvBtn').addEventListener('click', copyTsvToClipboard);
   document.getElementById('downloadCsvBtn').addEventListener('click', downloadCsv);
   document.getElementById('downloadJsonBtn').addEventListener('click', downloadJson);
 
   document.getElementById('resetClassBtn').addEventListener('click', async () => {
     const ok = confirm(
-      'Reset seluruh data kelas ini (nama siswa, foto lembar jawaban, dan seluruh hasil jawaban)?\n\nCatatan: API Key Gemini Anda tetap tersimpan.'
+      'Reset seluruh data kelas ini (nama siswa, foto lembar jawaban, dan seluruh hasil jawaban)?\n\nCatatan: API Key DeepSeek Anda tetap tersimpan.'
     );
     if (!ok) return;
 
@@ -1269,7 +1308,6 @@ function bindEvents() {
     showToast('Data kelas berhasil direset.', 'info');
   });
 
-  // Modal Paste Nama Siswa
   document.getElementById('openPasteNamesBtn').addEventListener('click', openPasteNamesModal);
   document.getElementById('closePasteNamesBtn').addEventListener('click', closePasteNamesModal);
   document.getElementById('cancelPasteNamesBtn').addEventListener('click', closePasteNamesModal);
@@ -1291,7 +1329,6 @@ function bindEvents() {
     document.getElementById('pasteNamesTextarea').value = '';
   });
 
-  // Modal Zoom Foto
   document.getElementById('closeImageModalBtn').addEventListener('click', closeImageModal);
   document.getElementById('imageModal').addEventListener('click', (e) => {
     if (e.target.id === 'imageModal') closeImageModal();
@@ -1318,13 +1355,11 @@ async function initApp() {
   syncConfigInputsFromState();
   bindEvents();
 
-  // Muat kembali foto tersimpan dari IndexedDB agar tidak hilang saat refresh
   const savedImages = await ImageStore.getAll();
   savedImages.forEach((dataUrl, id) => {
     imageCache.set(Number(id), dataUrl);
   });
 
-  // Pastikan flag hasImage sinkron dengan IndexedDB
   state.students.forEach((stu) => {
     stu.hasImage = imageCache.has(stu.id);
     stu.status = computeStudentStatus(stu);
